@@ -272,7 +272,8 @@ public class ChatbotController {
             "--- CURRENT VISITOR ---\n" +
             "Name: " + (visitorName.isEmpty() ? "Guest" : visitorName) + "\n" +
             (work.isEmpty() ? "" : "Stated Purpose: " + work + "\n") +
-            "Answer helpfully, accurately, and concisely (2-5 sentences unless asked for more details).";
+            "You have a built-in voice playback feature on this site, so never say you cannot speak or produce audio. " +
+            "Answer helpfully in plain clean English (avoid markdown symbols like ** or #). Use 2-5 sentences normally, or full length when the user asks for a longer response.";
 
         List<Map<String, String>> messages = new ArrayList<>();
         messages.add(Map.of("role", "system", "content", systemPrompt));
@@ -338,12 +339,12 @@ public class ChatbotController {
     private String callNemotronMessages(List<Map<String, String>> messages, int maxTokens, double temp) {
         if (nvidiaKey == null || nvidiaKey.isEmpty()) return null;
         try {
-            Map<String, Object> payload = Map.of(
-                "model", nvidiaModel,
-                "messages", messages,
-                "max_tokens", maxTokens,
-                "temperature", temp
-            );
+           Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("model", nvidiaModel);
+            payload.put("messages", messages);
+            payload.put("max_tokens", maxTokens);
+            payload.put("temperature", temp);
+            payload.put("chat_template_kwargs", Map.of("enable_thinking", false));
 
             HttpRequest req = HttpRequest.newBuilder()
                 .uri(URI.create("https://integrate.api.nvidia.com/v1/chat/completions"))
@@ -444,8 +445,9 @@ public class ChatbotController {
         if (text.isEmpty() || keyToUse == null || keyToUse.isBlank()) {
             return ResponseEntity.badRequest().build();
         }
-        if (text.length() > 900) {
-            text = text.substring(0, 900);
+       text = text.replaceAll("[*_`#]+", " ").replaceAll("\\s+", " ").trim();
+        if (text.length() > 600) {
+            text = text.substring(0, 600);
         }
 
         try {
