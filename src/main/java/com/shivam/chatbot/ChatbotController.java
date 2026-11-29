@@ -34,6 +34,24 @@ public class ChatbotController {
 
 	@Value("${NVIDIA_MAX_TOKENS:}")
     private int nvidiaMaxTokens;
+
+
+	@Value("${NVIDIA_TTS_API_KEY:}")
+    private String nvidiaTtsKey;
+
+    @Value("${NVIDIA_TTS_URL:}")
+    private String nvidiaTtsUrl;
+
+    @Value("${NVIDIA_TTS_VOICE:}")
+    private String nvidiaTtsVoice;
+
+    @Value("${NVIDIA_TTS_LANG:}")
+    private String nvidiaTtsLang;
+
+    @Value("${NVIDIA_TTS_SAMPLE_RATE:}")
+    private String nvidiaTtsSampleRate;
+
+	
 	
   	@Value("${NVIDIA_MAX_TOKENS:}")
         private int maxChatTokens;	
@@ -385,4 +403,95 @@ public class ChatbotController {
     private String esc(String s) {
         return clean(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
+
+
+
+
+
+@GetMapping("/test-tts")
+    public Map<String, Object> testTts() {
+        Map<String, Object> resMap = new LinkedHashMap<>();
+        String keyToUse = (nvidiaTtsKey != null && !nvidiaTtsKey.isBlank()) ? nvidiaTtsKey : nvidiaKey;
+        resMap.put("hasSeparateTtsKey", nvidiaTtsKey != null && !nvidiaTtsKey.isBlank());
+        resMap.put("ttsUrl", nvidiaTtsUrl);
+        resMap.put("voice", nvidiaTtsVoice);
+
+        if (keyToUse == null || keyToUse.isBlank()) {
+            resMap.put("ok", false);
+            resMap.put("error", "NVIDIA_TTS_API_KEY is missing in Render Environment");
+            return resMap;
+        }
+
+        try {
+            HttpResponse<byte[]> res = callNvidiaTts("Hello, I am Shivam's AI assistant.", keyToUse);
+            resMap.put("statusCode", res.statusCode());
+            resMap.put("ok", res.statusCode() < 400 && res.body().length > 100);
+            resMap.put("audioBytes", res.body().length);
+            if (res.statusCode() >= 400) {
+                resMap.put("errorBody", new String(res.body(), StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            resMap.put("ok", false);
+            resMap.put("exception", e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+        return resMap;
+    }
+
+    @PostMapping("/tts")
+    public ResponseEntity<byte[]> textToSpeech(@RequestBody Map<String, String> body) {
+        String text = clean(body.get("text"));
+        String keyToUse = (nvidiaTtsKey != null && !nvidiaTtsKey.isBlank()) ? nvidiaTtsKey : nvidiaKey;
+        if (text.isEmpty() || keyToUse == null || keyToUse.isBlank()) {
+            return ResponseEntity.badRequest().build();
+        }
+        if (text.length() > 900) {
+            text = text.substring(0, 900);
+        }
+
+        try {
+            HttpResponse<byte[]> res = callNvidiaTts(text, keyToUse);
+            if (res.statusCode() >= 400) {
+                System.err.println("NVIDIA TTS Error " + res.statusCode() + ": " + new String(res.body(), StandardCharsets.UTF_8));
+                return ResponseEntity.status(res.statusCode()).build();
+            }
+            return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("audio/wav"))
+                .body(res.body());
+        } catch (Exception e) {
+            System.err.println("NVIDIA TTS Exception: " + e.getMessage());
+            return ResponseEntity.internalServerError().build();
+        }
+    }
+
+    private HttpResponse<byte[]> callNvidiaTts(String text, String apiKey) throws Exception {
+        String boundary = "----ShivamTtsBoundary" + System.currentTimeMillis();
+        Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("text", text);
+        fields.put("language", nvidiaTtsLang);
+        fields.put("voice", nvidiaTtsVoice);
+        fields.put("encoding", "LINEAR_PCM");
+        fields.put("sample_rate_hz", nvidiaTtsSampleRate);
+
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> entry : fields.entrySet()) {
+            sb.append("--").append(boundary).append("\r\n");
+            sb.append("Content-Disposition: form-data; name=\"").append(entry.getKey()).append("\"\r\n\r\n");
+            sb.append(entry.getValue()).append("\r\n");
+        }
+        sb.append("--").append(boundary).append("--\r\n");
+
+        HttpRequest req = HttpRequest.newBuilder()
+            .uri(URI.create(nvidiaTtsUrl))
+            .timeout(Duration.ofSeconds(30))
+            .header("Authorization", "Bearer " + apiKey)
+            .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+            .POST(HttpRequest.BodyPublishers.ofString(sb.toString(), StandardCharsets.UTF_8))
+            .build();
+
+        return http.send(req, HttpResponse.BodyHandlers.ofByteArray());
+    }
+	
+
+
+
 }
