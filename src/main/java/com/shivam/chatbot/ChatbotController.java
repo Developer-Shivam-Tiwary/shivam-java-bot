@@ -3,6 +3,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import java.nio.charset.StandardCharsets;
 
+import java.net.URLEncoder;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
@@ -68,6 +70,21 @@ public class ChatbotController {
     @Value("${NOTIFY_EMAIL:}")
     private String notifyEmail;
 
+
+	@Value("${GITHUB_KB_REPO:}")
+    private String githubKbRepo;
+
+    @Value("${GITHUB_KB_BRANCH:main}")
+    private String githubKbBranch;
+
+    @Value("${GITHUB_KB_CACHE_MIN:}")
+    private long githubKbCacheMin;
+
+    private volatile String cachedKb = "";
+    private volatile long cachedKbAt = 0L;
+    private volatile int cachedKbFiles = 0;
+
+	
     public ChatbotController(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
@@ -260,18 +277,22 @@ public class ChatbotController {
         String visitorName = str(body.get("visitorName"));
         String work = str(body.get("work"));
 
+       String liveKnowledge = loadGithubKnowledge(false);
+        String profileSection = !liveKnowledge.isEmpty()
+            ? "--- SHIVAM TIWARY OFFICIAL KNOWLEDGE BASE (FROM GITHUB) ---\n" + liveKnowledge + "\n"
+            : "--- ABOUT SHIVAM TIWARY ---\n" +
+              "Role: Full Stack Developer & MCA Student (NIET Greater Noida, 8.24/10 CGPA).\n" +
+              "Technical Skills: Core Java, JDBC, Spring Boot, Python, C, HTML5, CSS3, JavaScript, MySQL, TiDB Cloud, Git, GitHub.\n" +
+              "Contact Email: shivamtiwaryniet@gmail.com.\n";
+
         String systemPrompt =
             "/no_think\n" +
             "You are Shivam Tiwary's official portfolio AI assistant. Always reply in clear, polite, professional English.\n" +
-            "--- ABOUT SHIVAM TIWARY ---\n" +
-            "Role: Full Stack Developer & MCA Student.\n" +
-            "Education: Pursuing Master of Computer Applications (MCA, 2025-2027) at NIET, Greater Noida (AKTU) with 8.24/10 CGPA in Semester I. Completed B.Sc. Mathematics (2022-2025) from Shershah College, Sasaram (VKSU) with 67.6%.\n" +
-            "Technical Skills: Core Java, JDBC, Spring Boot, Python, C Programming, HTML5, CSS3, JavaScript, MySQL, TiDB Cloud, Git, GitHub, Linux/Bash.\n" +
-            "CS Fundamentals & Tools: OOP, Data Structures & Algorithms (DSA), DBMS, Operating Systems, VS Code, IntelliJ IDEA.\n" +
-            "Contact Email: shivamtiwaryniet@gmail.com.\n" +
+            profileSection +
             "--- CURRENT VISITOR ---\n" +
             "Name: " + (visitorName.isEmpty() ? "Guest" : visitorName) + "\n" +
             (work.isEmpty() ? "" : "Stated Purpose: " + work + "\n") +
+            "Use exact facts, project details, and URLs from the knowledge base above when asked; never invent fake links. " +
             "You have a built-in voice playback feature on this site, so never say you cannot speak or produce audio. " +
             "Answer helpfully in plain clean English (avoid markdown symbols like ** or #). Use 2-5 sentences normally, or full length when the user asks for a longer response.";
 
@@ -494,6 +515,103 @@ public class ChatbotController {
     }
 	
 
+@GetMapping("/kb-status")
+    public Map<String, Object> kbStatus() {
+        String kb = loadGithubKnowledge(false);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("configured", githubKbRepo != null && !githubKbRepo.isBlank());
+        res.put("repo", githubKbRepo);
+        res.put("branch", githubKbBranch);
+        res.put("filesLoaded", cachedKbFiles);
+        res.put("totalChars", kb.length());
+        return res;
+    }
 
+    @GetMapping("/refresh-kb")
+    public Map<String, Object> refreshKb() {
+        String kb = loadGithubKnowledge(true);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("refreshed", true);
+        res.put("filesLoaded", cachedKbFiles);
+        res.put("totalChars", kb.length());
+        return res;
+    }
+
+    private String loadGithubKnowledge(boolean forceRefresh) {
+        if (githubKbRepo == null || githubKbRepo.isBlank()) return "";
+        long cacheMs = Math.max(1L, githubKbCacheMin) * 60_000L;
+        long now = System.currentTimeMillis();
+        if (!forceRefresh && !cachedKb.isEmpty() && (now - cachedKbAt) < cacheMs) {
+            return cachedKb;
+        }
+
+        synchronized (this) {
+            now = System.currentTimeMillis();
+            if (!forceRefresh && !cachedKb.isEmpty() && (now - cachedKbAt) < cacheMs) {
+                return cachedKb;
+            }
+            try {
+                String repoSlug = githubKbRepo.trim()
+                    .replaceAll("^https?://github\\.com/", "")
+                    .replaceAll("\\.git$", "")
+                    .replaceAll("/+$", "");
+                String branch = (githubKbBranch == null || githubKbBranch.isBlank()) ? "main" : githubKbBranch.trim();
+                String baseRaw = "https://raw.githubusercontent.com/" + repoSlug + "/" + branch + "/";
+
+                HttpRequest idxReq = HttpRequest.newBuilder()
+                    .uri(URI.create(baseRaw + "index.json?t=" + now))
+                    .timeout(Duration.ofSeconds(10))
+                    .GET()
+                    .build();
+                HttpResponse<String> idxRes = http.send(idxReq, HttpResponse.BodyHandlers.ofString());
+                if (idxRes.statusCode() >= 400) {
+                    System.err.println("KB index.json HTTP " + idxRes.statusCode());
+                    return cachedKb;
+                }
+
+                JsonNode root = mapper.readTree(idxRes.body());
+                JsonNode listNode = root.isArray() ? root : root.path("files");
+                if (!listNode.isArray()) return cachedKb;
+
+                StringBuilder combined = new StringBuilder();
+                int count = 0;
+                for (JsonNode item : listNode) {
+                    String path = clean(item.asText(""));
+                    if (path.isEmpty() || path.contains("..")) continue;
+
+                    String[] segs = path.replaceAll("^/+", "").split("/");
+                    StringBuilder encodedPath = new StringBuilder();
+                    for (int i = 0; i < segs.length; i++) {
+                        if (i > 0) encodedPath.append("/");
+                        encodedPath.append(URLEncoder.encode(segs[i], StandardCharsets.UTF_8).replace("+", "%20"));
+                    }
+
+                    HttpRequest fReq = HttpRequest.newBuilder()
+                        .uri(URI.create(baseRaw + encodedPath + "?t=" + now))
+                        .timeout(Duration.ofSeconds(10))
+                        .GET()
+                        .build();
+                    HttpResponse<String> fRes = http.send(fReq, HttpResponse.BodyHandlers.ofString());
+                    if (fRes.statusCode() < 400 && fRes.body() != null && !fRes.body().isBlank()) {
+                        combined.append("=== ").append(path).append(" ===\n")
+                                .append(fRes.body().trim()).append("\n\n");
+                        count++;
+                        if (combined.length() >= 40000) break;
+                    }
+                }
+
+                if (combined.length() > 0) {
+                    cachedKb = combined.length() > 40000 ? combined.substring(0, 40000) : combined.toString();
+                    cachedKbAt = System.currentTimeMillis();
+                    cachedKbFiles = count;
+                }
+            } catch (Exception e) {
+                System.err.println("KB Load Exception: " + e.getMessage());
+            }
+            return cachedKb;
+        }
+    }
+
+	
 
 }
